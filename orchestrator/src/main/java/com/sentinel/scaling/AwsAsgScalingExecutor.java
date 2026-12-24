@@ -56,6 +56,11 @@ public class AwsAsgScalingExecutor implements ScalingExecutor {
     }
 
     @Override
+    public String mode() {
+        return "aws";
+    }
+
+    @Override
     public boolean isHealthy() {
         // TODO: Validate AWS credentials and ASG existence
         logger.warn("AWS health check: credentials and ASG validation not yet implemented");

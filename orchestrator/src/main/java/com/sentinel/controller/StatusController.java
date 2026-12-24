@@ -4,7 +4,9 @@ import com.sentinel.gate.ConfidenceGate;
 import com.sentinel.model.ScalingAction;
 import com.sentinel.repository.ScalingActionRepository;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.util.HashMap;
@@ -62,7 +64,11 @@ public class StatusController {
     @PostMapping("/config")
     public Map<String, Object> updateConfig(@RequestBody Map<String, Double> payload) {
         if (payload.containsKey("confidence_threshold")) {
-            confidenceGate.setThreshold(payload.get("confidence_threshold"));
+            try {
+                confidenceGate.setThreshold(payload.get("confidence_threshold"));
+            } catch (IllegalArgumentException e) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());
+            }
         }
         return getConfig();
     }

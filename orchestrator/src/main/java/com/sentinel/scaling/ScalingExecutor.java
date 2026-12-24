@@ -36,6 +36,9 @@ public interface ScalingExecutor {
      */
     ReplicaStatus getReplicaStatus();
 
+    /** Short name for the audit log: "local" or "aws". */
+    String mode();
+
     /**
      * Check if the scaling executor is healthy and able to execute actions.
      */

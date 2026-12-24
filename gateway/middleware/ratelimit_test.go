@@ -1,11 +1,10 @@
 package middleware
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
@@ -22,15 +21,12 @@ func TestRateLimitMiddleware(t *testing.T) {
 		Addr: s.Addr(),
 	})
 
-	os.Setenv("RATE_LIMIT_PER_MIN", "2")
-	defer os.Unsetenv("RATE_LIMIT_PER_MIN")
-
 	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))
 	})
 
-	handler := RateLimitMiddleware(rdb)(nextHandler)
+	handler := RateLimitMiddleware(rdb, 2)(nextHandler)
 
 	tests := []struct {
 		name           string
@@ -79,8 +75,8 @@ func TestRateLimitMiddleware(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest("GET", tc.path, nil)
-			ctx := context.WithValue(req.Context(), clientIDKey, tc.clientID)
-			req = req.WithContext(ctx)
+			c, req := withClient(req)
+			c.id = tc.clientID
 
 			rr := httptest.NewRecorder()
 			handler.ServeHTTP(rr, req)
@@ -90,5 +86,71 @@ func TestRateLimitMiddleware(t *testing.T) {
 					tc.name, status, tc.expectedStatus)
 			}
 		})
+	}
+}
+
+// newLimitedClient returns the fake Redis server and a function that sends one request as "client1".
+func newLimitedClient(t *testing.T, limit int) (*miniredis.Miniredis, func() *httptest.ResponseRecorder) {
+	t.Helper()
+	server := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { rdb.Close() })
+
+	handler := RateLimitMiddleware(rdb, limit)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	return server, func() *httptest.ResponseRecorder {
+		c, req := withClient(httptest.NewRequest("GET", "/api", nil))
+		c.id = "client1"
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+}
+
+func TestRateLimitWindowEnds(t *testing.T) {
+	server, send := newLimitedClient(t, 1)
+
+	if code := send().Code; code != http.StatusOK {
+		t.Fatalf("first request: got %d, want 200", code)
+	}
+	server.FastForward(20 * time.Second)
+
+	rejected := send()
+	if rejected.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request: got %d, want 429", rejected.Code)
+	}
+	if got := rejected.Header().Get("Retry-After"); got != "40" {
+		t.Errorf("Retry-After: got %q, want the 40 seconds left in the window", got)
+	}
+
+	server.FastForward(41 * time.Second)
+	if code := send().Code; code != http.StatusOK {
+		t.Errorf("after the window: got %d, want 200", code)
+	}
+}
+
+func TestRateLimitRepairsCounterWithoutExpiry(t *testing.T) {
+	server, send := newLimitedClient(t, 1)
+	server.Set("ratelimit:client1", "500") // left behind without an expiry
+
+	if code := send().Code; code != http.StatusTooManyRequests {
+		t.Fatalf("got %d, want 429", code)
+	}
+	server.FastForward(61 * time.Second)
+	if code := send().Code; code != http.StatusOK {
+		t.Errorf("the client stays blocked: got %d, want 200", code)
+	}
+}
+
+func TestRateLimitAllowsRequestsWhenRedisIsDown(t *testing.T) {
+	server, send := newLimitedClient(t, 1)
+	server.Close()
+
+	for i := 0; i < 3; i++ {
+		if code := send().Code; code != http.StatusOK {
+			t.Fatalf("request %d: got %d, want 200", i+1, code)
+		}
 	}
 }

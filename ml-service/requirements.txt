@@ -1,7 +1,9 @@
 fastapi==0.110.0
 uvicorn[standard]==0.29.0
 xgboost>=2.0.3
-scikit-learn>=1.4.2
+# The committed isolation_forest.pkl was saved with 1.8.0; newer versions cannot read it.
+# Retrain (make train) before changing this.
+scikit-learn==1.8.0
 pandas>=2.2.1
 numpy>=1.26.4
 pydantic>=2.6.4

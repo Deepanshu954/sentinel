@@ -1,27 +1,34 @@
 package com.sentinel.dispatcher;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sentinel.client.MLServiceClient.PredictionResponse;
 import com.sentinel.scaling.ScalePolicy;
 import com.sentinel.scaling.ScalePolicy.ScaleDecision;
 import com.sentinel.scaling.ScalingExecutor;
+import com.sentinel.scaling.ScalingExecutor.ReplicaStatus;
 import com.sentinel.scaling.ScalingExecutor.ScaleResult;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.time.Instant;
-import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+/** Turns a trusted prediction into a scaling action and tells the rest of the system about it. */
 @Component
 public class ActionDispatcher {
     private static final Logger logger = LoggerFactory.getLogger(ActionDispatcher.class);
+
+    private static final String ACTIONS_CHANNEL = "scaling.actions";
+    private static final String PREWARM_KEY = "sentinel:cache:prewarm:status";
+    private static final Duration PREWARM_TTL = Duration.ofMinutes(5);
 
     private final StringRedisTemplate redisTemplate;
     private final MeterRegistry meterRegistry;
@@ -47,101 +54,89 @@ public class ActionDispatcher {
         this.actualReplicasGauge = actualReplicasGauge;
     }
 
-    /**
-     * Dispatch result containing scaling metadata for audit trail.
-     */
+    /** What happened, for the audit log. */
     public record DispatchResult(
-        int desiredReplicas,
-        int actualReplicas,
-        long provisioningLatencyMs,
-        String scalerMode,
-        String scaleAction
+            int desiredReplicas,
+            int actualReplicas,
+            long provisioningLatencyMs,
+            String scalerMode,
+            String scaleAction // the policy's action, or FAILED if it could not be carried out
     ) {}
 
-    /**
-     * Execute a dispatch action: evaluate scaling policy, execute scaling if needed,
-     * and continue existing Redis pub/sub notification.
-     */
     public DispatchResult dispatch(PredictionResponse prediction) {
-        DispatchResult result;
+        useRunningReplicaCount();
 
-        try {
-            // 1. Evaluate scaling policy (cooldown, thresholds, hysteresis)
-            ScaleDecision decision = scalePolicy.evaluate(prediction.predicted_req_rate());
-            logger.info("ScalePolicy decision: action={}, current={}, target={}, reason={}",
-                    decision.action(), decision.currentReplicas(), decision.targetReplicas(), decision.reason());
+        ScaleDecision decision = scalePolicy.evaluate(prediction.predicted_req_rate());
+        DispatchResult result = execute(decision);
 
-            // 2. Execute scaling if policy says so
-            int desiredReplicas = decision.targetReplicas();
-            int actualReplicas = decision.currentReplicas();
-            long provisioningMs = 0;
-            String scaleAction = decision.action();
+        recordMetrics(decision, result);
+        logger.info("DISPATCH: {} ({}) | predicted_rate={} | replicas {} -> {} | latency={}ms",
+                result.scaleAction(), decision.reason(), prediction.predicted_req_rate(),
+                decision.currentReplicas(), result.desiredReplicas(), result.provisioningLatencyMs());
 
-            if ("SCALE_OUT".equals(decision.action())) {
-                ScaleResult scaleResult = scalingExecutor.executeScaleOut(
-                        decision.currentReplicas(), decision.targetReplicas());
-                if (scaleResult.success()) {
-                    scalePolicy.recordScaleAction(scaleResult.desiredReplicas());
-                    actualReplicas = scaleResult.actualReplicas();
-                    provisioningMs = scaleResult.provisioningLatencyMs();
-                }
-                meterRegistry.counter("sentinel_scaling_decisions_total", "action", "SCALE_OUT").increment();
+        notifySubscribers(prediction, result);
+        return result;
+    }
 
-            } else if ("SCALE_IN".equals(decision.action())) {
-                ScaleResult scaleResult = scalingExecutor.executeScaleIn(
-                        decision.currentReplicas(), decision.targetReplicas());
-                if (scaleResult.success()) {
-                    scalePolicy.recordScaleAction(scaleResult.desiredReplicas());
-                    actualReplicas = scaleResult.actualReplicas();
-                    provisioningMs = scaleResult.provisioningLatencyMs();
-                }
-                meterRegistry.counter("sentinel_scaling_decisions_total", "action", "SCALE_IN").increment();
+    /** The policy starts at the minimum. After a restart, more replicas may already be running. */
+    private void useRunningReplicaCount() {
+        ReplicaStatus status = scalingExecutor.getReplicaStatus();
+        if (status.running() > 0) {
+            scalePolicy.updateCurrentReplicas(status.running());
+        }
+    }
 
-            } else if ("COOLDOWN".equals(decision.action())) {
-                meterRegistry.counter("sentinel_scaling_decisions_total", "action", "COOLDOWN").increment();
-            } else {
-                meterRegistry.counter("sentinel_scaling_decisions_total", "action", "HOLD").increment();
-            }
+    private DispatchResult execute(ScaleDecision decision) {
+        int current = decision.currentReplicas();
+        int target = decision.targetReplicas();
 
-            // Update Prometheus gauges
-            desiredReplicasGauge.set((double) desiredReplicas);
-            actualReplicasGauge.set((double) Math.max(actualReplicas, 0));
+        ScaleResult scaled = switch (decision.action()) {
+            case "SCALE_OUT" -> scalingExecutor.executeScaleOut(current, target);
+            case "SCALE_IN" -> scalingExecutor.executeScaleIn(current, target);
+            default -> null;
+        };
 
-            // Record provisioning latency histogram
-            if (provisioningMs > 0) {
-                meterRegistry.timer("sentinel_scaling_provisioning_latency_seconds")
-                        .record(provisioningMs, TimeUnit.MILLISECONDS);
-            }
-
-            result = new DispatchResult(desiredReplicas, actualReplicas, provisioningMs, "local", scaleAction);
-
-            // 3. Redis pub/sub notification (existing behavior, preserved)
-            redisTemplate.opsForValue().set("sentinel:cache:prewarm:status", "active", 300, TimeUnit.SECONDS);
-
-            Map<String, Object> payload = new HashMap<>();
-            payload.put("action", scaleAction);
-            payload.put("predicted_rate", prediction.predicted_req_rate());
-            payload.put("confidence", prediction.confidence());
-            payload.put("desired_replicas", desiredReplicas);
-            payload.put("actual_replicas", actualReplicas);
-            payload.put("provisioning_latency_ms", provisioningMs);
-            payload.put("timestamp", Instant.now().toEpochMilli());
-
-            String jsonPayload = objectMapper.writeValueAsString(payload);
-            redisTemplate.convertAndSend("scaling.actions", jsonPayload);
-
-            logger.info("DISPATCH: {} | predicted_rate={} | replicas {}->{} | latency={}ms",
-                    scaleAction, prediction.predicted_req_rate(), decision.currentReplicas(),
-                    desiredReplicas, provisioningMs);
-
-            // Micrometer counter for backwards compatibility
-            meterRegistry.counter("sentinel_scaling_actions_total", "action", "DISPATCH").increment();
-
-        } catch (Exception e) {
-            logger.error("Failed to execute dispatch: {}", e.getMessage());
-            result = new DispatchResult(0, 0, 0, "local", "ERROR");
+        if (scaled == null) {
+            return new DispatchResult(target, current, 0, scalingExecutor.mode(), decision.action());
+        }
+        if (!scaled.success()) {
+            logger.error("{} to {} replicas failed: {}", decision.action(), target, scaled.message());
+            return new DispatchResult(target, current, 0, scalingExecutor.mode(), "FAILED");
         }
 
-        return result;
+        scalePolicy.recordScaleAction(scaled.desiredReplicas());
+        return new DispatchResult(target, scaled.actualReplicas(), scaled.provisioningLatencyMs(),
+                scalingExecutor.mode(), decision.action());
+    }
+
+    private void recordMetrics(ScaleDecision decision, DispatchResult result) {
+        desiredReplicasGauge.set((double) result.desiredReplicas());
+        actualReplicasGauge.set((double) Math.max(result.actualReplicas(), 0));
+
+        meterRegistry.counter("sentinel_scaling_decisions_total", "action", result.scaleAction()).increment();
+        meterRegistry.counter("sentinel_scaling_actions_total", "action", "DISPATCH").increment();
+        if (result.provisioningLatencyMs() > 0) {
+            meterRegistry.timer("sentinel_scaling_provisioning_latency_seconds")
+                    .record(Duration.ofMillis(result.provisioningLatencyMs()));
+        }
+    }
+
+    /** A failure here must not hide a scaling action that did happen, so it is only logged. */
+    private void notifySubscribers(PredictionResponse prediction, DispatchResult result) {
+        try {
+            String message = objectMapper.writeValueAsString(Map.of(
+                    "action", result.scaleAction(),
+                    "predicted_rate", prediction.predicted_req_rate(),
+                    "confidence", prediction.confidence(),
+                    "desired_replicas", result.desiredReplicas(),
+                    "actual_replicas", result.actualReplicas(),
+                    "provisioning_latency_ms", result.provisioningLatencyMs(),
+                    "timestamp", Instant.now().toEpochMilli()
+            ));
+            redisTemplate.opsForValue().set(PREWARM_KEY, "active", PREWARM_TTL);
+            redisTemplate.convertAndSend(ACTIONS_CHANNEL, message);
+        } catch (DataAccessException | JsonProcessingException e) {
+            logger.error("Could not publish the scaling action: {}", e.getMessage());
+        }
     }
 }

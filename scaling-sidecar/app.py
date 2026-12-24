@@ -22,6 +22,10 @@ app = Flask(__name__)
 COMPOSE_DIR = os.environ.get("COMPOSE_DIR", "/workspace")
 COMPOSE_PROJECT = os.environ.get("COMPOSE_PROJECT", "sentinel")
 
+# This service holds the Docker socket, so it only touches the services named here.
+SCALABLE_SERVICES = set(os.environ.get("SCALABLE_SERVICES", "demo-backend").split(","))
+MAX_REPLICAS = 10
+
 
 def _run_compose(*args, timeout=30):
     """Run a docker compose command and return (returncode, stdout, stderr)."""
@@ -50,10 +54,14 @@ def scale():
     """
     data = request.get_json(force=True)
     service = data.get("service", "demo-backend")
-    replicas = int(data.get("replicas", 1))
+    if service not in SCALABLE_SERVICES:
+        return jsonify({"status": "error", "error": f"service may not be scaled: {service}"}), 403
 
-    # Safety bounds
-    replicas = max(1, min(replicas, 10))
+    try:
+        replicas = int(data.get("replicas", 1))
+    except (TypeError, ValueError):
+        return jsonify({"status": "error", "error": "replicas must be a whole number"}), 400
+    replicas = max(1, min(replicas, MAX_REPLICAS))
 
     app.logger.info(f"Scaling {service} to {replicas} replicas")
     start = time.time()

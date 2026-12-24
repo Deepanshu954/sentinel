@@ -14,7 +14,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.List;
@@ -48,8 +47,9 @@ public class PredictionScheduler {
         meterRegistry.gauge("sentinel_ml_confidence_score", confidenceGaugeRef, AtomicReference::get);
     }
 
-    @Scheduled(fixedRateString = "${sentinel.polling.interval.ms:5000}")
-    @Transactional
+    // fixedDelay: a slow scaling action must not cause a burst of cycles afterwards.
+    // No transaction around the cycle, or a database connection would be held during the HTTP calls.
+    @Scheduled(fixedDelayString = "${sentinel.polling.interval.ms:5000}")
     public void executePredictionCycle() {
         long startTime = System.currentTimeMillis();
         
@@ -79,7 +79,7 @@ public class PredictionScheduler {
         
         confidenceGaugeRef.set(prediction.confidence());
         
-        GateDecision decision = confidenceGate.evaluate(prediction.confidence(), prediction.predicted_req_rate());
+        GateDecision decision = confidenceGate.evaluate(prediction.confidence());
         
         ScalingAction record = new ScalingAction();
         
@@ -93,7 +93,7 @@ public class PredictionScheduler {
             record.setScalerMode(dispatchResult.scalerMode());
             record.setScaleAction(dispatchResult.scaleAction());
         } else {
-            logger.info("HOLD: Prediction confidence or rate didn't meet thresholds. Reason: {}, Confidence: {}", 
+            logger.info("HOLD: {} (confidence {})",
                     decision.reason(), decision.confidence());
             record.setScaleAction("HOLD");
         }

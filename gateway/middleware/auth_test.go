@@ -3,7 +3,6 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
@@ -11,9 +10,7 @@ import (
 )
 
 func TestAuthMiddleware(t *testing.T) {
-	secret := "test-secret"
-	os.Setenv("JWT_SECRET", secret)
-	defer os.Unsetenv("JWT_SECRET")
+	secret := []byte("test-secret")
 
 	// Helper to generate token
 	generateToken := func(clientID string, expired bool) string {
@@ -27,7 +24,7 @@ func TestAuthMiddleware(t *testing.T) {
 		}
 
 		token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-		str, _ := token.SignedString([]byte(secret))
+		str, _ := token.SignedString(secret)
 		return str
 	}
 
@@ -105,12 +102,42 @@ func TestAuthMiddleware(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			})
 
-			handler := AuthMiddleware(nextHandler)
+			handler := AuthMiddleware(secret)(nextHandler)
 			handler.ServeHTTP(rr, req)
 
 			if status := rr.Code; status != tc.expectedStatus {
 				t.Errorf("handler returned wrong status code: got %v want %v",
 					status, tc.expectedStatus)
+			}
+		})
+	}
+}
+
+func TestAuthRejectsOtherSigningMethods(t *testing.T) {
+	secret := []byte("test-secret")
+	claims := jwt.MapClaims{"client_id": "client123", "exp": time.Now().Add(time.Hour).Unix()}
+
+	unsigned, err := jwt.NewWithClaims(jwt.SigningMethodNone, claims).SignedString(jwt.UnsafeAllowNoneSignatureType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs512, err := jwt.NewWithClaims(jwt.SigningMethodHS512, claims).SignedString(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := AuthMiddleware(secret)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the request must not get through")
+	}))
+
+	for name, token := range map[string]string{"none": unsigned, "HS512": hs512} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/api", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			if rr.Code != http.StatusUnauthorized {
+				t.Errorf("got status %d, want 401", rr.Code)
 			}
 		})
 	}

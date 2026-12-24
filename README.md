@@ -1,256 +1,100 @@
-# 🛡️ Sentinel
+# Sentinel
 
-**Intelligent API Observability & Auto-Scaling Platform**
+[![CI](https://github.com/Deepanshu954/sentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Deepanshu954/sentinel/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A distributed backend system that monitors API traffic in real-time, extracts 26 statistical features via streaming, and uses ML to predict load patterns and dispatch auto-scaling decisions.
+**Autoscaling that acts before the load arrives.** Sentinel watches API traffic, predicts the request rate a few minutes
+ahead, and adds or removes replicas only when the prediction is trustworthy.
 
-```bash
-bash launch.sh
+Three services in three languages: a Go gateway, a Java orchestrator and a Python ML service, connected by Kafka.
+
+```mermaid
+flowchart LR
+    Client -->|request + JWT| Gateway["Gateway<br/>Go"]
+    Gateway -->|proxy| Backend["Demo backend<br/>1 to 6 replicas"]
+    Gateway -->|api.events| Kafka[(Kafka)]
+    Gateway -.->|rate limit| Redis[(Redis)]
+    Kafka --> Orchestrator["Orchestrator<br/>Java, Spring Boot"]
+    Orchestrator -->|26 features| Influx[(InfluxDB)]
+    Orchestrator -->|"/predict"| ML["ML service<br/>Python, XGBoost"]
+    Orchestrator -->|audit log| Postgres[(PostgreSQL)]
+    Orchestrator -->|scale| Sidecar["Scaling sidecar"] --> Backend
 ```
 
----
+## How a scaling decision is made
 
-## Architecture
+1. **Observe.** The gateway checks the JWT, applies a per-client rate limit, forwards the request and publishes an event to Kafka.
+2. **Summarise.** A Kafka Streams job turns the events into 26 features: time of day, request rates over 1 to 30 minutes, latency spread, trends.
+3. **Predict.** Every 5 seconds, three XGBoost models predict the coming request rate: a central value, a low and a high one.
+4. **Judge.** The closer the low and high values are, the higher the confidence. Below 0.75, nothing happens.
+5. **Act.** The scaling policy picks the replica count. A cooldown, a delay before scaling in and a step limit stop it from flapping.
+6. **Record.** Every decision goes to PostgreSQL, and Prometheus and Grafana show it live.
 
-```
-                                    ┌─────────────────────────────────┐
-                                    │           Grafana :3000         │
-                                    │    (7-panel dashboard)          │
-                                    └──────────┬──────────────────────┘
-                                               │ query
-                                    ┌──────────▼──────────────────────┐
-                                    │        Prometheus :9090          │
-                                    │    (scrapes all services)        │
-                                    └──────────┬──────────────────────┘
-                                               │ scrape
-         ┌─────────────────────────────────────┐│
-         │                                     ││
-  HTTP   │  ┌──────────┐   ┌───────────┐  ┌───▼▼───────────────────┐
-──────►  │  │  Redis    │   │  Kafka    │  │     Orchestrator       │
-  :8080  │  │  :6379    │◄──┤  :9092    │◄─┤     :8090              │
-         │  │(rate lim.)│   │           │  │  ┌─PredictionScheduler │
-  ┌──────┤  └──────────┘   │ api.events│  │  ├─ConfidenceGate      │
-  │  Go  │                 │ api.feats │  │  ├─ActionDispatcher     │
-  │ Gate-│                 └─────┬─────┘  │  └─Kafka Streams       │
-  │  way │                       │        │     (26 features)       │
-  └──┬───┘                       │        └───────┬─────────────────┘
-     │ publish                   │                │ REST
-     └──────────────────────►    │                ▼
-                                 │        ┌───────────────────────┐
-                                 │        │    ML Service :8000   │
-                                 │        │  ┌─XGBoost Regressor  │
-              ┌──────────┐       │        │  └─Isolation Forest   │
-              │PostgreSQL │◄─────┘        └───────────────────────┘
-              │  :5432    │  audit log
-              │(actions)  │       ┌───────────────────────┐
-              └───────────┘       │    InfluxDB :8086      │
-                                  │  (time-series store)   │
-                                  └───────────────────────┘
-```
+An Isolation Forest behind `/anomaly` also tells unusual traffic from normal traffic.
 
-## Quick Start
+## Run it
 
-### Prerequisites
-
-- Docker Desktop (with Docker Compose v2)
-- Python 3.11+
-- ~3 GB free RAM
-
-### Launch
+You need Docker with Compose, Python 3.11 or newer, and about 3 GB of free memory.
 
 ```bash
 git clone https://github.com/Deepanshu954/sentinel.git
 cd sentinel
+cp .env.example .env
 bash launch.sh
 ```
 
-The launch script will:
-1. ✅ Check system prerequisites
-2. ✅ Train ML models (if missing)
-3. ✅ Build & start all 9 services
-4. ✅ Run health checks
-5. ✅ Execute 30-point validation
-6. ✅ Display access URLs
-
-### Run Demo
+Then watch it scale. The demo sends normal traffic, a surge and a recovery, and changes real container replicas:
 
 ```bash
 bash scripts/demo.sh
 ```
 
-### Documentation
+| What | Where |
+|---|---|
+| Gateway | http://localhost:8080 |
+| Orchestrator status and last actions | http://localhost:8090/api/status, http://localhost:8090/api/actions |
+| ML service (interactive API docs) | http://localhost:8000/docs |
+| Grafana (`admin` / `sentinel`) | http://localhost:3000 |
+| Prometheus | http://localhost:9090 |
 
-Complete reference for developers and operators:
-- **[Architecture Overview](docs/0_overview.md)**
-- **[API Gateway](docs/service_gateway.md)**
-- **[Orchestrator](docs/service_orchestrator.md)**
-- **[ML Service](docs/service_ml.md)**
-- **[Infrastructure](docs/infrastructure.md)**
-- **[Dataset Preparation Guide](docs/DATASET_PREP_GUIDE.md)**
+`./sentinel.sh` and `make help` list the other commands. The passwords in this repository are for local use only.
 
-### Dataset Strategy
-
-Sentinel supports two data paths for ML model training:
-
-| Mode | Command | Description |
-|------|---------|-------------|
-| **Legacy** | `bash scripts/train.sh` | Synthetic 30-day traffic (default, no downloads) |
-| **Multi-Source** | `USE_MULTISOURCE_DATA=1 bash scripts/train.sh` | Manifest-driven real-world dataset fusion |
-
-One-command local dataset bootstrap (no Kaggle account required):
-```bash
-bash scripts/fetch_public_datasets.sh core
-```
-
-Multi-source pipeline supports: NASA HTTP traces, Wikimedia pageviews, Azure Functions/VM traces, Google ClusterData 2019, and Alibaba cluster traces. See the [Dataset Preparation Guide](docs/DATASET_PREP_GUIDE.md) for setup instructions.
-
-### Autoscaling Demo
-
-Sentinel includes a local autoscaling demo that triggers **real Docker replica changes** based on ML predictions:
+## Tests
 
 ```bash
-bash scripts/demo.sh    # 5-phase scenario: baseline → surge → recovery
+cd gateway && go test ./...
+cd orchestrator && mvn test
+cd ml-service && pip install -r requirements.txt pytest && python -m pytest
 ```
 
-The demo runs entirely on your MacBook — no cloud spend required. It uses a `demo-backend` service as the scaling target (1–6 replicas), with anti-thrashing guardrails (cooldown, hysteresis, step limits).
+They run on every pull request. With the stack running, `bash scripts/validate_sentinel.sh` also checks the services end to end.
 
-- **[How it works](docs/local_autoscaling_demo.md)** — architecture, phases, configuration
-- **[AWS activation guide](docs/aws_future_activation.md)** — switching to production AWS ASG scaling
+## Design choices
 
----
+- **Go for the gateway.** It sits in the path of every request, so it has to be light and handle many connections.
+- **Kafka between gateway and orchestrator.** Analysis can be slow or down without slowing requests.
+- **Prediction range instead of a single number.** The gap between the low and high prediction is a cheap measure of doubt.
+- **If Redis is down, requests pass.** Losing the rate limit for a while is better than losing the API.
+- **The executor is an interface.** Local Docker scaling works today. The AWS class marks where cloud scaling would go.
 
-## Commands
+## Limits
 
-### sentinel.sh (recommended)
-```bash
-./sentinel.sh start      # Full launch with health checks
-./sentinel.sh stop       # Stop all services
-./sentinel.sh restart    # Restart all services
-./sentinel.sh status     # Show running services
-./sentinel.sh test       # Run 30-point validation
-./sentinel.sh demo       # Run live demo
-./sentinel.sh logs       # Tail orchestrator logs
-./sentinel.sh token      # Generate JWT token
-./sentinel.sh curl       # Fire an authenticated test request
-./sentinel.sh build ml-service  # Rebuild a specific service
-./sentinel.sh clean      # Delete all data & volumes
-```
+- It scales Docker containers on one machine. AWS scaling is a stub.
+- The committed models are trained on generated or public traffic data, not on production traffic.
+- CPU use, connections, cache hit ratio, replica count and queue depth are placeholders in the live features.
+- The [research paper](docs/research-paper.pdf) behind the project describes an LSTM and XGBoost ensemble. Only XGBoost is
+  built, and the paper's figures have not been reproduced with this code.
 
-### Make targets
-```bash
-make up      # Start all services
-make down    # Stop all services
-make test    # Run validation suite
-make demo    # Run live demo
-make train   # Train ML models in container
-make datasets # Fetch public datasets for local multi-source training
-make train-multisource # Build multi-source dataset + train locally
-make clean   # Destroy all data
-```
+## Find your way
 
----
-
-## Tech Stack
-
-| Layer | Technology | Purpose |
-|-------|-----------|---------|
-| **API Gateway** | Go 1.22 | JWT auth, rate limiting, Kafka publishing |
-| **Message Broker** | Apache Kafka (KRaft) | Event streaming, no Zookeeper |
-| **Stream Processing** | Kafka Streams (Java) | 26-feature extraction pipeline |
-| **Orchestrator** | Spring Boot 3.3 | ML integration, confidence gate, action dispatch |
-| **ML Service** | Python FastAPI | XGBoost prediction, Isolation Forest anomaly detection |
-| **Time-Series DB** | InfluxDB 2.7 | Feature vector storage |
-| **Cache** | Redis 7 | Rate limiting, action dispatch |
-| **Relational DB** | PostgreSQL 16 | Scaling action audit log |
-| **Monitoring** | Prometheus + Grafana | Metrics collection, dashboards |
-
-## Services & Ports
-
-| Service | Port | URL |
-|---------|------|-----|
-| API Gateway | 8080 | http://localhost:8080 |
-| ML Service | 8000 | http://localhost:8000 |
-| Orchestrator | 8090 | http://localhost:8090 |
-| Grafana | 3000 | http://localhost:3000 |
-| Prometheus | 9090 | http://localhost:9090 |
-| InfluxDB | 8086 | http://localhost:8086 |
-| Kafka | 9092 | — |
-| Redis | 6379 | — |
-| PostgreSQL | 5432 | — |
-| Demo Backend (target) | 8081 | http://localhost:8081 |
-| Scaling Sidecar | 5050 | http://localhost:5050 |
-
-**Grafana login:** `admin` / `sentinel`
-
----
-
-## Project Structure
-
-```
-sentinel/
-├── gateway/                    # Go API gateway
-│   ├── main.go                 # HTTP server, routing
-│   ├── middleware/
-│   │   ├── auth.go             # JWT authentication
-│   │   ├── ratelimit.go        # Redis-backed rate limiting
-│   │   └── logging.go          # Request logging
-│   ├── kafka/producer.go       # Kafka event publisher
-│   ├── metrics/prometheus.go   # Prometheus metrics
-│   └── Dockerfile
-├── orchestrator/               # Spring Boot orchestrator
-│   └── src/main/java/com/sentinel/
-│       ├── client/             # MLServiceClient, InfluxDBReader
-│       ├── gate/               # ConfidenceGate
-│       ├── dispatcher/         # ActionDispatcher
-│       ├── scheduler/          # PredictionScheduler
-│       ├── streaming/          # Kafka Streams topology
-│       └── scaling/            # Local/AWS scaling executors + policy
-├── ml-service/                 # Python ML service
-│   ├── main.py                 # DEPRECATED dev stub (see service/main.py)
-│   ├── service/main.py         # API routes (/predict, /anomaly)
-│   ├── ml/                     # Training scripts
-│   ├── model_weights/          # Trained model artifacts (.json, .pkl)
-│   └── scripts/                # Multi-source dataset + quality pipeline
-├── demo-backend/               # Load-sensitive backend used for scaling demo
-├── scaling-sidecar/            # Docker scaling control plane (local mode)
-├── infra/
-│   ├── grafana/                # Dashboard + datasource configs
-│   └── prometheus/             # Prometheus scrape config
-├── scripts/
-│   ├── validate_sentinel.sh    # 30-point validation suite
-│   ├── demo.sh                 # Live demo script
-│   ├── train.sh                # ML model training orchestration
-│   ├── fetch_public_datasets.sh # Local dataset bootstrap
-│   └── generate_jwt.py         # JWT token generator
-├── docs/                       # Modular developer documentation
-│   ├── 0_overview.md           # System architecture & flow
-│   ├── service_gateway.md      # Gateway details (Go)
-│   ├── service_orchestrator.md # Orchestrator details (Java)
-│   ├── service_ml.md           # ML service details (Python)
-│   └── infrastructure.md       # Shared infra (Prometheus, Grafana)
-├── docker-compose.yml          # 11-service stack
-├── launch.sh                   # One-command launcher
-├── sentinel.sh                 # CLI utility
-├── Makefile                    # Make targets
-└── README.md
-```
-
-## Validation
-
-```bash
-bash scripts/validate_sentinel.sh
-```
-
-Runs 30 checks across all components:
-- **Week 0**: Docker infrastructure (9 services)
-- **Week 1**: Gateway, JWT, rate limiting, Kafka events
-- **Week 2**: Orchestrator, Kafka Streams, InfluxDB feature ingestion
-- **Week 3**: ML service, prediction, anomaly detection
-- **Week 4**: Prometheus, Grafana, dashboards
+| Folder | Contents |
+|---|---|
+| [`gateway/`](gateway) | Go: JWT, rate limit, proxy, Kafka producer ([docs](docs/service_gateway.md)) |
+| [`orchestrator/`](orchestrator) | Java: features, confidence gate, scaling policy ([docs](docs/service_orchestrator.md)) |
+| [`ml-service/`](ml-service) | Python: API, training, dataset adapters ([docs](docs/service_ml.md), [datasets](docs/DATASET_PREP_GUIDE.md)) |
+| [`demo-backend/`](demo-backend), [`scaling-sidecar/`](scaling-sidecar) | The service that gets scaled, and the helper that scales it |
+| [`infra/`](infra) | Prometheus and Grafana setup ([docs](docs/infrastructure.md)) |
 
 ## License
 
-MIT
-
-**Developer:** Deepanshu Chauhan (E23CSEU1617, Bennett University)
-**Research Paper:** Optimizing API Performance Using AI-Based Predictive Request Management
+[MIT](LICENSE)

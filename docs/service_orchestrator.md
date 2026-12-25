@@ -20,13 +20,19 @@ The Orchestrator is the brain of the platform. It extracts features from raw tra
 - **InfluxDB**: Storage for all 26 computed features.
 - **ML Service**: Provides prediction and anomaly endpoints.
 - **PostgreSQL**: Hardened audit trail for all scaling actions.
-  - **Table Schema**: `scaling_actions`
-    - `id`: Serial Primary Key
-    - `endpoint`: VARCHAR(255)
-    - `predicted_rate`: FLOAT
-    - `confidence`: FLOAT
-    - `action`: VARCHAR(50) (DISPATCH/HOLD)
-    - `created_at`: TIMESTAMP DEFAULT NOW()
+  - **Table**: `scaling_actions`, created from `model/ScalingAction.java`. One row per prediction cycle: the gate's decision
+    (`action_type`), the scaling action (`scale_action`), the confidence, the predicted rate and the replica counts.
+
+## Scaling rules (`scaling/ScalePolicy.java`)
+
+| Situation | Action |
+|---|---|
+| Less than 60 s since the last change | `COOLDOWN` |
+| Predicted rate above 500 requests/s | `SCALE_OUT`, at most 2 replicas per step, 6 in total |
+| Below 200 requests/s for 120 s without a break | `SCALE_IN`, at most 2 replicas per step, never below 1 |
+| Anything else | `HOLD` |
+
+A change that could not be carried out is stored as `FAILED` and starts no cooldown.
 
 ## Safe/Dangerous Changes
 - **[SAFE]**: Adjusting the `CONFIDENCE_THRESHOLD` in `.env`.
@@ -34,5 +40,5 @@ The Orchestrator is the brain of the platform. It extracts features from raw tra
 
 ## Red Flags
 - **"InfluxDB Query returned empty"**: Gateway is likely not producing events, or Kafka Streams is stalled.
-- **"Prediction too uncertain"**: ML model is struggling with high variance traffic (Holding state).
+- **`HOLD` with `below_threshold`**: ML model is struggling with high variance traffic (Holding state).
 - **PostgreSQL Connection Failures**: Check `POSTGRES_USER` role permissions.

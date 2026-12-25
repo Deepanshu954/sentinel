@@ -4,7 +4,7 @@ The Gateway is the entry point for all API traffic. It handles authentication, r
 
 ## Purpose
 - **Authenticate**: Validates JWTs using HMAC-SHA256.
-- **Rate Limit**: Implements a sliding-window rate limiter backed by Redis.
+- **Rate Limit**: Counts requests per client in one-minute windows in Redis. If Redis is down, requests pass.
 - **Produce**: Publishes every request's metadata to the `api.events` Kafka topic.
 
 ## WHERE is the code?
@@ -15,8 +15,8 @@ The Gateway is the entry point for all API traffic. It handles authentication, r
 
 ## Dependencies
 - **Redis**: Stores rate-limiting counters.
-  - **Key Pattern**: `ratelimit:{client_id}:{endpoint}`
-  - **TTL**: 60 seconds (sliding window).
+  - **Key Pattern**: `ratelimit:{client_id}`
+  - **TTL**: 60 seconds, set together with the first count (one Lua script).
 - **Kafka**: Receives `api.events` stream.
 - **Prometheus**: Scrapes `/metrics` for traffic analysis.
 
@@ -31,6 +31,7 @@ The Gateway exposes the following key Prometheus metrics:
 - **[DANGEROUS]**: Modifying JWT validation logic or decreasing the rate limit without adjusting `.env`.
 
 ## Red Flags
+- **The gateway exits at once**: `JWT_SECRET` is not set.
 - **401 Unauthorized**: Client credentials (JWT) are missing or invalid.
 - **429 Too Many Requests**: Client has exceeded the configured rate limit.
 - **502 Bad Gateway**: This is **expected** if no upstream backend is configured.

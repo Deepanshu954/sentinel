@@ -1,185 +1,138 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
-from fastapi.middleware.cors import CORSMiddleware
-from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST
-from pydantic import BaseModel
-from typing import List, Optional
-import xgboost as xgb
-import pickle
-import numpy as np
+"""Sentinel ML service: predicts the request rate and flags unusual traffic."""
+
+import logging
 import os
+import pickle
 import time
+from contextlib import asynccontextmanager
+from pathlib import Path
 
-app = FastAPI(title="Sentinel ML Service", version="1.0.0")
+import numpy as np
+import xgboost as xgb
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+from .models import AnomalyResponse, FeatureInput, HealthResponse, PredictionResponse
 
-# Pydantic Schemas
-class FeatureInput(BaseModel):
-    features: List[float]
+logger = logging.getLogger("sentinel.ml")
 
-class PredictionResponse(BaseModel):
-    predicted_req_rate: float
-    lower_bound: float
-    upper_bound: float
-    confidence: float
-    action: str
-    threshold_used: float
+CONFIDENCE_THRESHOLD = float(os.getenv("CONFIDENCE_THRESHOLD", "0.75"))
 
-class AnomalyResponse(BaseModel):
-    is_anomaly: bool
-    anomaly_score: float
-    interpretation: str
+# Docker mounts the trained models at /app/models.
+MODELS_DIR = Path(os.getenv("MODELS_DIR", Path(__file__).resolve().parent.parent / "models"))
 
-class HealthResponse(BaseModel):
-    status: str
-    models_loaded: bool
-    model_count: int
-
-# Thread-safe global model references
-models = {
-    "main": None,
-    "lower": None,
-    "upper": None,
-    "iforest": None
+XGB_FILES = {
+    "main": "xgb_model.json",
+    "lower": "xgb_lower.json",
+    "upper": "xgb_upper.json",
 }
+ISOLATION_FOREST_FILE = "isolation_forest.pkl"
 
-# Prometheus Metrics
+# decision_function() is negative for anomalies. Scores just above zero are borderline.
+SUSPICIOUS_BELOW = 0.05
+
+models = {"main": None, "lower": None, "upper": None, "iforest": None}
+
 PREDICTIONS_TOTAL = Counter("sentinel_ml_predictions_total", "Total predictions made")
 PREDICTION_LATENCY = Histogram("sentinel_ml_prediction_latency_seconds", "Latency of prediction requests")
 CONFIDENCE_SCORE = Gauge("sentinel_ml_confidence_score", "Last prediction confidence score")
 ANOMALIES_DETECTED = Counter("sentinel_ml_anomalies_detected_total", "Total anomalies detected")
 
-CONFIDENCE_THRESHOLD = float(os.getenv("CONFIDENCE_THRESHOLD", "0.75"))
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+def load_models(models_dir: Path = MODELS_DIR) -> None:
+    """Load each model on its own, so one broken file does not take the others down."""
+    for name, filename in XGB_FILES.items():
+        try:
+            regressor = xgb.XGBRegressor()
+            regressor.load_model(models_dir / filename)
+            models[name] = regressor
+        except Exception:
+            logger.exception("Could not load %s", filename)
 
-@app.on_event("startup")
-def load_models():
-    # Resolve correct parent directory regardless of local vs docker context
-    root_dir = os.path.dirname(BASE_DIR)
-    # Inside docker compose this maps to /app/models
-    main_model_path = os.path.join(root_dir, "models", "xgb_model.json")
-    lower_model_path = os.path.join(root_dir, "models", "xgb_lower.json")
-    upper_model_path = os.path.join(root_dir, "models", "xgb_upper.json")
-    iso_model_path = os.path.join(root_dir, "models", "isolation_forest.pkl")
-        
     try:
-        if os.path.exists(main_model_path):
-            m = xgb.XGBRegressor()
-            m.load_model(main_model_path)
-            models["main"] = m
-            
-        if os.path.exists(lower_model_path):
-            l = xgb.XGBRegressor()
-            l.load_model(lower_model_path)
-            models["lower"] = l
-            
-        if os.path.exists(upper_model_path):
-            u = xgb.XGBRegressor()
-            u.load_model(upper_model_path)
-            models["upper"] = u
-            
-        if os.path.exists(iso_model_path):
-            with open(iso_model_path, "rb") as f:
-                models["iforest"] = pickle.load(f)
-                
-    except Exception as e:
-        print(f"Error loading models: {e}")
+        with open(models_dir / ISOLATION_FOREST_FILE, "rb") as file:
+            models["iforest"] = pickle.load(file)
+    except Exception:
+        logger.exception("Could not load %s", ISOLATION_FOREST_FILE)
 
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    return JSONResponse(status_code=500, content={"error": str(exc)})
 
-@app.exception_handler(ValueError)
-async def value_error_handler(request: Request, exc: ValueError):
-    return JSONResponse(status_code=400, content={"error": str(exc)})
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    load_models()
+    yield
+
+
+app = FastAPI(title="Sentinel ML Service", version="1.1.0", lifespan=lifespan)
+
+
+def confidence_from_bounds(predicted: float, lower: float, upper: float) -> float:
+    """1 when the 10% and 90% predictions agree, 0 when they are as far apart as the prediction itself."""
+    spread = (upper - lower) / max(predicted, 1.0)
+    return max(0.0, min(1.0, 1.0 - spread))
+
 
 @app.post("/predict", response_model=PredictionResponse)
-def predict(payload: FeatureInput):
-    if not all([models["main"], models["lower"], models["upper"]]):
-        return JSONResponse(status_code=503, content={"error": "Models are not loaded or missing."})
-        
-    start_time = time.time()
-    
-    if len(payload.features) != 26:
-        return JSONResponse(status_code=422, content={"error": f"Must provide exactly 26 features. Got {len(payload.features)}."})
-        
-    X = np.array(payload.features).reshape(1, -1)
+def predict(payload: FeatureInput) -> PredictionResponse:
+    if any(models[name] is None for name in XGB_FILES):
+        raise HTTPException(status_code=503, detail="Prediction models are not loaded.")
+
+    started = time.perf_counter()
+    row = np.array(payload.features).reshape(1, -1)
+
+    predicted = float(models["main"].predict(row)[0])
+    lower = float(models["lower"].predict(row)[0])
+    upper = float(models["upper"].predict(row)[0])
+    confidence = confidence_from_bounds(predicted, lower, upper)
+
     PREDICTIONS_TOTAL.inc()
-    
-    main_pred = float(models["main"].predict(X)[0])
-    lower_pred = float(models["lower"].predict(X)[0])
-    upper_pred = float(models["upper"].predict(X)[0])
-    
-    # Mathematical confidence bounded [0, 1]
-    diff = upper_pred - lower_pred
-    C = 1.0 - (diff / max(main_pred, 1.0))
-    C = max(0.0, min(1.0, float(C)))
-    
-    CONFIDENCE_SCORE.set(C)
-    action = "DISPATCH" if C >= CONFIDENCE_THRESHOLD else "HOLD"
-    
-    latency = time.time() - start_time
-    PREDICTION_LATENCY.observe(latency)
-    
+    CONFIDENCE_SCORE.set(confidence)
+    PREDICTION_LATENCY.observe(time.perf_counter() - started)
+
     return PredictionResponse(
-        predicted_req_rate=main_pred,
-        lower_bound=lower_pred,
-        upper_bound=upper_pred,
-        confidence=C,
-        action=action,
-        threshold_used=CONFIDENCE_THRESHOLD
+        predicted_req_rate=predicted,
+        lower_bound=lower,
+        upper_bound=upper,
+        confidence=confidence,
+        action="DISPATCH" if confidence >= CONFIDENCE_THRESHOLD else "HOLD",
+        threshold_used=CONFIDENCE_THRESHOLD,
     )
+
 
 @app.post("/anomaly", response_model=AnomalyResponse)
-def detect_anomaly(payload: FeatureInput):
-    if not models["iforest"]:
-        return JSONResponse(status_code=503, content={"error": "Isolation Forest model is not loaded."})
-        
-    if len(payload.features) != 26:
-        return JSONResponse(status_code=422, content={"error": f"Must provide exactly 26 features. Got {len(payload.features)}."})
-        
-    X = np.array(payload.features).reshape(1, -1)
-    
-    # isolation_forest.score_samples(X) 
-    score = float(models["iforest"].score_samples(X)[0])
-    
-    if score > -0.1:
+def detect_anomaly(payload: FeatureInput) -> AnomalyResponse:
+    if models["iforest"] is None:
+        raise HTTPException(status_code=503, detail="Anomaly model is not loaded.")
+
+    row = np.array(payload.features).reshape(1, -1)
+    score = float(models["iforest"].decision_function(row)[0])
+
+    if score < 0:
         interpretation = "anomaly"
-        is_anomaly = True
         ANOMALIES_DETECTED.inc()
-    elif score > -0.2:
+    elif score < SUSPICIOUS_BELOW:
         interpretation = "suspicious"
-        is_anomaly = False
     else:
         interpretation = "normal"
-        is_anomaly = False
-        
+
     return AnomalyResponse(
-        is_anomaly=is_anomaly,
+        is_anomaly=interpretation == "anomaly",
         anomaly_score=score,
-        interpretation=interpretation
+        interpretation=interpretation,
     )
+
 
 @app.get("/health", response_model=HealthResponse)
-def health():
-    count = sum(1 for m in models.values() if m is not None)
+def health() -> HealthResponse:
+    loaded = sum(model is not None for model in models.values())
+    all_loaded = loaded == len(models)
     return HealthResponse(
-        status="ok",
-        models_loaded=(count == 4),
-        model_count=count
+        status="ok" if all_loaded else "degraded",
+        models_loaded=all_loaded,
+        model_count=loaded,
     )
 
+
 @app.get("/metrics")
-def metrics():
-    return Response(
-        content=generate_latest(),
-        media_type=CONTENT_TYPE_LATEST
-    )
+def metrics() -> Response:
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)

@@ -8,7 +8,7 @@ import (
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
 )
 
-// APIEvent matches the api.events schema from SENTINEL_CONTEXT.md.
+// APIEvent is the message on the api.events topic (see docs/0_overview.md).
 type APIEvent struct {
 	Ts        int64  `json:"ts"`
 	Endpoint  string `json:"endpoint"`
@@ -32,11 +32,11 @@ type Producer struct {
 // It starts a background goroutine to consume delivery reports.
 func NewProducer(brokers string) (*Producer, error) {
 	p, err := kafka.NewProducer(&kafka.ConfigMap{
-		"bootstrap.servers":  brokers,
-		"acks":               "1",
-		"retries":            3,
-		"linger.ms":          5,
-		"compression.type":   "snappy",
+		"bootstrap.servers":   brokers,
+		"acks":                "1",
+		"retries":             3,
+		"linger.ms":           5,
+		"compression.type":    "snappy",
 		"delivery.timeout.ms": 10000,
 	})
 	if err != nil {

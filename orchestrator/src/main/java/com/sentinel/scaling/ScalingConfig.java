@@ -7,6 +7,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -78,11 +80,16 @@ public class ScalingConfig {
                 "outThreshold={}, inThreshold={}, inDelay={}s",
                 minReplicas, maxReplicas, cooldownSeconds, maxStepSize,
                 scaleOutRateThreshold, scaleInRateThreshold, scaleInDelaySeconds);
-        return new ScalePolicy(
-                minReplicas, maxReplicas, cooldownSeconds,
-                maxStepSize, scaleOutRateThreshold,
-                scaleInRateThreshold, scaleInDelaySeconds
+        var limits = new ScalePolicy.Limits(
+                minReplicas,
+                maxReplicas,
+                maxStepSize,
+                Duration.ofSeconds(cooldownSeconds),
+                Duration.ofSeconds(scaleInDelaySeconds),
+                scaleOutRateThreshold,
+                scaleInRateThreshold
         );
+        return new ScalePolicy(limits, Clock.systemUTC());
     }
 
     @Bean

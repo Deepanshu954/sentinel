@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.sentinel.streaming.model.FeatureVector;
+import com.sentinel.streaming.model.TimeFeatures;
 import jakarta.annotation.PreDestroy;
 import org.apache.kafka.common.serialization.Serdes;
 import org.apache.kafka.streams.KafkaStreams;
@@ -26,9 +27,6 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDateTime;
-import java.time.ZoneOffset;
-import java.time.temporal.IsoFields;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
@@ -149,24 +147,14 @@ public class FeatureExtractionJob {
                 }
 
                 Instant eventTime = Instant.ofEpochMilli(timestamp);
-                LocalDateTime ldt = LocalDateTime.ofInstant(eventTime, ZoneOffset.UTC);
-
-                int hour = ldt.getHour();
-                int dayOfWeek = ldt.getDayOfWeek().getValue();
-                double hourSin = Math.sin(2 * Math.PI * hour / 24.0);
-                double hourCos = Math.cos(2 * Math.PI * hour / 24.0);
-                double dowSin = Math.sin(2 * Math.PI * dayOfWeek / 7.0);
-                double dowCos = Math.cos(2 * Math.PI * dayOfWeek / 7.0);
-                double weekOfYear = ldt.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR);
-                double isWeekend = (dayOfWeek >= 6) ? 1.0 : 0.0;
-                double isHoliday = 0.0;
-                double dayOfMonth = ldt.getDayOfMonth();
+                TimeFeatures time = TimeFeatures.at(eventTime);
 
                 Runtime rt = Runtime.getRuntime();
                 long maxMemory = rt.maxMemory();
                 long memoryUsed = rt.totalMemory() - rt.freeMemory();
                 double memoryPressure = maxMemory > 0 ? (double) memoryUsed / maxMemory : 0.0;
-                double cpuUtil = memoryPressure; 
+                // Placeholders: these five are not measured yet (see "Limits" in the README).
+                double cpuUtil = memoryPressure;
                 double activeConnections = 1.0;
                 double cacheHitRatio = 0.5;
                 double replicaCount = 1.0;
@@ -250,7 +238,8 @@ public class FeatureExtractionJob {
 
                 FeatureVector fv = new FeatureVector(
                         endpoint, eventTime,
-                        hourSin, hourCos, dowSin, dowCos, weekOfYear, isWeekend, isHoliday, dayOfMonth,
+                        time.hourSin(), time.hourCos(), time.dowSin(), time.dowCos(),
+                        time.weekOfYear(), time.isWeekend(), time.isHoliday(), time.dayOfMonth(),
                         reqRate1m, reqRate5m, reqRate15m, reqRate30m,
                         latencyStd5m, latencyStd15m, reqMax5m, reqMax15m,
                         ewma03, ewma07, rateOfChange, autocorrLag1,

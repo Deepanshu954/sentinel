@@ -56,10 +56,10 @@ The research paper ("Optimizing API Performance Using AI-Based Predictive Reques
 1. Add LSTM time-series model trained on the same 26-feature windows.
 2. Implement ensemble prediction averaging or stacking.
 3. Derive confidence from model agreement (correlation of LSTM vs XGBoost predictions).
-4. Benchmark against paper's claimed 95M request throughput and p95 latency improvements.
+4. Measure throughput and latency under load. The paper's figures have not been reproduced with this code.
 
 ## Red Flags (System-Wide)
-- **Validation Score < 30/30**: Run `./scripts/validate_sentinel.sh` immediately.
+- **The validation script reports failures**: Run `./scripts/validate_sentinel.sh` again after a minute; Kafka starts slowly.
 - **InfluxDB Authentication**: Ensure `INFLUX_TOKEN` is synced across all services in `.env`.
 - **Kafka Startup**: Kafka takes ~60s to initialize. Services will retry connection.
 

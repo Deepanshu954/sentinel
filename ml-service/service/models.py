@@ -1,14 +1,18 @@
-from pydantic import BaseModel, Field, field_validator
-from typing import List, Dict, Any
+"""Request and response bodies of the ML service."""
+
+from pydantic import BaseModel, Field
+
+FEATURE_COUNT = 26
+
 
 class FeatureInput(BaseModel):
-    features: List[float] = Field(..., description="Exactly 26 features")
+    features: list[float] = Field(
+        ...,
+        min_length=FEATURE_COUNT,
+        max_length=FEATURE_COUNT,
+        description="The 26 features, in the order listed in docs/service_ml.md",
+    )
 
-    @field_validator('features')
-    def validate_features_length(cls, v):
-        if len(v) != 26:
-            raise ValueError(f"Features array must be exactly 26 elements long, got {len(v)}")
-        return v
 
 class PredictionResponse(BaseModel):
     predicted_req_rate: float
@@ -18,10 +22,12 @@ class PredictionResponse(BaseModel):
     action: str  # "DISPATCH" | "HOLD"
     threshold_used: float
 
+
 class AnomalyResponse(BaseModel):
     is_anomaly: bool
-    anomaly_score: float
+    anomaly_score: float  # below 0 means anomaly
     interpretation: str  # "normal" | "suspicious" | "anomaly"
+
 
 class HealthResponse(BaseModel):
     status: str

@@ -1,88 +1,71 @@
 package middleware
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
 )
 
-type contextKey string
+// AuthMiddleware checks the JWT bearer token and stores its client_id for the other middleware.
+// secret must not be empty: an empty key would accept tokens that anybody can sign.
+func AuthMiddleware(secret []byte) func(http.Handler) http.Handler {
+	parser := jwt.NewParser(jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+	key := func(*jwt.Token) (any, error) { return secret, nil }
 
-const clientIDKey contextKey = "client_id"
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isPublic(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
 
-// ClientIDFromContext extracts the client_id stored by AuthMiddleware.
-func ClientIDFromContext(ctx context.Context) string {
-	if v, ok := ctx.Value(clientIDKey).(string); ok {
-		return v
-	}
-	return "anonymous"
-}
+			header := r.Header.Get("Authorization")
+			if header == "" {
+				writeAuthError(w, "missing_header")
+				return
+			}
 
-// AuthMiddleware validates JWT Bearer tokens and injects client_id into context.
-func AuthMiddleware(next http.Handler) http.Handler {
-	secret := []byte(os.Getenv("JWT_SECRET"))
+			scheme, tokenString, found := strings.Cut(header, " ")
+			if !found || !strings.EqualFold(scheme, "Bearer") {
+				writeAuthError(w, "invalid_format")
+				return
+			}
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Skip auth for health and metrics endpoints
-		if r.URL.Path == "/health" || r.URL.Path == "/metrics" {
+			claims := jwt.MapClaims{}
+			if _, err := parser.ParseWithClaims(tokenString, claims, key); err != nil {
+				reason := "invalid_token"
+				if errors.Is(err, jwt.ErrTokenExpired) {
+					reason = "expired_token"
+				}
+				slog.Warn("jwt validation failed", "error", err, "reason", reason)
+				writeAuthError(w, reason)
+				return
+			}
+
+			clientID, _ := claims["client_id"].(string)
+			if clientID == "" {
+				clientID = "unknown"
+			}
+
+			c, r := withClient(r)
+			c.id = clientID
 			next.ServeHTTP(w, r)
-			return
-		}
-
-		header := r.Header.Get("Authorization")
-		if header == "" {
-			writeAuthError(w, http.StatusUnauthorized, "missing_header")
-			return
-		}
-
-		parts := strings.SplitN(header, " ", 2)
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-			writeAuthError(w, http.StatusUnauthorized, "invalid_format")
-			return
-		}
-
-		tokenString := parts[1]
-		token, err := jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) {
-			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-				return nil, jwt.ErrSignatureInvalid
-			}
-			return secret, nil
 		})
-
-		if err != nil {
-			reason := "invalid_token"
-			if strings.Contains(err.Error(), "expired") {
-				reason = "expired_token"
-			}
-			slog.Warn("jwt validation failed", "error", err, "reason", reason)
-			writeAuthError(w, http.StatusUnauthorized, reason)
-			return
-		}
-
-		claims, ok := token.Claims.(jwt.MapClaims)
-		if !ok || !token.Valid {
-			writeAuthError(w, http.StatusUnauthorized, "invalid_token")
-			return
-		}
-
-		clientID, _ := claims["client_id"].(string)
-		if clientID == "" {
-			clientID = "unknown"
-		}
-
-		ctx := context.WithValue(r.Context(), clientIDKey, clientID)
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
+	}
 }
 
-func writeAuthError(w http.ResponseWriter, status int, reason string) {
+// isPublic reports whether a path needs no token and no rate limit.
+func isPublic(path string) bool {
+	return path == "/health" || path == "/metrics"
+}
+
+func writeAuthError(w http.ResponseWriter, reason string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
+	w.WriteHeader(http.StatusUnauthorized)
 	json.NewEncoder(w).Encode(map[string]string{
 		"error":  "unauthorized",
 		"reason": reason,

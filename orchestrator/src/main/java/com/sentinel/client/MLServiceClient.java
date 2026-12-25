@@ -52,7 +52,7 @@ public class MLServiceClient {
             } catch (Exception e) {
                 if (attempt < MAX_RETRIES) {
                     logger.warn("ML service /predict attempt {} failed ({}), retrying...", attempt + 1, e.getMessage());
-                    try { Thread.sleep(RETRY_DELAY_MS * (attempt + 1)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                    try { Thread.sleep(RETRY_DELAY_MS * (attempt + 1)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return Optional.empty(); }
                 } else {
                     logger.error("Failed to call ML service /predict after {} attempts: {}", MAX_RETRIES + 1, e.getMessage());
                 }

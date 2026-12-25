@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -32,6 +34,13 @@ func main() {
 	targetURL := envOr("TARGET_URL", "http://localhost:9999")
 	kafkaBrokers := envOr("KAFKA_BROKERS", "kafka:9092")
 	redisAddr := envOr("REDIS_ADDR", "redis:6379")
+	rateLimit := positiveIntOr("RATE_LIMIT_PER_MIN", 1000)
+
+	jwtSecret := os.Getenv("JWT_SECRET")
+	if jwtSecret == "" {
+		slog.Error("JWT_SECRET is not set; without it anybody could sign a valid token")
+		os.Exit(1)
+	}
 
 	// ── Redis client (shared, thread-safe) ───────────────────────────────
 	rdb := redis.NewClient(&redis.Options{
@@ -83,9 +92,9 @@ func main() {
 	// /api/* routes are proxied; publish Kafka event after response
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		rc := &statusCapture{ResponseWriter: w, statusCode: http.StatusOK}
+		recorder := middleware.NewResponseRecorder(w)
 
-		proxy.ServeHTTP(rc, r)
+		proxy.ServeHTTP(recorder, r)
 
 		latencyMs := time.Since(start).Milliseconds()
 		clientID := middleware.ClientIDFromContext(r.Context())
@@ -96,16 +105,16 @@ func main() {
 			Method:    r.Method,
 			ClientID:  clientID,
 			LatencyMs: latencyMs,
-			Status:    rc.statusCode,
-			BytesSent: rc.bytesWritten,
+			Status:    recorder.StatusCode,
+			BytesSent: recorder.BytesWritten,
 		})
 	})
 
 	// ── Middleware chain ─────────────────────────────────────────────────
 	// Order: Recovery → Logging → Auth → RateLimit → Handler
 	var handler http.Handler = mux
-	handler = middleware.RateLimitMiddleware(rdb)(handler)
-	handler = middleware.AuthMiddleware(handler)
+	handler = middleware.RateLimitMiddleware(rdb, rateLimit)(handler)
+	handler = middleware.AuthMiddleware([]byte(jwtSecret))(handler)
 	handler = middleware.LoggingMiddleware(handler)
 	handler = recoveryMiddleware(handler)
 
@@ -124,7 +133,7 @@ func main() {
 
 	go func() {
 		slog.Info("listening", "addr", srv.Addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("server error", "error", err)
 			os.Exit(1)
 		}
@@ -152,28 +161,24 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+// positiveIntOr reads a whole number above zero, or returns the fallback.
+func positiveIntOr(key string, fallback int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		slog.Warn("ignoring invalid setting", "key", key, "value", raw, "using", fallback)
+		return fallback
+	}
+	return n
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
-}
-
-// statusCapture captures the response status and bytes for Kafka events.
-type statusCapture struct {
-	http.ResponseWriter
-	statusCode   int
-	bytesWritten int
-}
-
-func (sc *statusCapture) WriteHeader(code int) {
-	sc.statusCode = code
-	sc.ResponseWriter.WriteHeader(code)
-}
-
-func (sc *statusCapture) Write(b []byte) (int, error) {
-	n, err := sc.ResponseWriter.Write(b)
-	sc.bytesWritten += n
-	return n, err
 }
 
 // recoveryMiddleware catches panics and returns a 500 JSON response.

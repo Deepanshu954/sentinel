@@ -3,10 +3,8 @@ package middleware
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"strconv"
 	"time"
 
@@ -15,49 +13,42 @@ import (
 	"github.com/Deepanshu954/sentinel/gateway/metrics"
 )
 
-// RateLimitMiddleware enforces per-client token-bucket rate limiting via Redis.
-// Uses INCR + EXPIRE 60s pattern. Fails open if Redis is unavailable.
-func RateLimitMiddleware(rdb *redis.Client) func(http.Handler) http.Handler {
-	limit := 1000
-	if v := os.Getenv("RATE_LIMIT_PER_MIN"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
-			limit = parsed
-		}
-	}
+const rateLimitWindow = time.Minute
 
+// countRequest adds one to the counter and gives it an expiry in the same step. As two separate
+// commands, a crash in between would leave a counter that never expires and blocks the client for good.
+var countRequest = redis.NewScript(`
+local count = redis.call('INCR', KEYS[1])
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl < 0 then
+  ttl = tonumber(ARGV[1])
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+return {count, ttl}
+`)
+
+// RateLimitMiddleware allows each client limit requests per minute (fixed window, counted in Redis).
+// If Redis is down, requests pass: losing the limit is better than losing the API.
+func RateLimitMiddleware(rdb *redis.Client, limit int) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Skip rate limiting for health and metrics
-			if r.URL.Path == "/health" || r.URL.Path == "/metrics" {
+			if isPublic(r.URL.Path) {
 				next.ServeHTTP(w, r)
 				return
 			}
 
 			clientID := ClientIDFromContext(r.Context())
-			key := fmt.Sprintf("ratelimit:%s", clientID)
-
-			ctx := r.Context()
-			allowed, err := checkRateLimit(ctx, rdb, key, limit)
+			count, resetIn, err := countInWindow(r.Context(), rdb, clientID)
 			if err != nil {
-				// Fail open — let the request through but log warning
-				slog.Warn("redis rate limit check failed, allowing request",
-					"client_id", clientID,
-					"error", err,
-				)
+				slog.Warn("rate limit check failed, allowing request", "client_id", clientID, "error", err)
 				next.ServeHTTP(w, r)
 				return
 			}
 
-			if !allowed {
+			if count > int64(limit) {
 				metrics.RateLimitedTotal.WithLabelValues(clientID).Inc()
 				slog.Warn("rate limit exceeded", "client_id", clientID, "limit", limit)
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Retry-After", "60")
-				w.WriteHeader(http.StatusTooManyRequests)
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"error":       "rate_limit_exceeded",
-					"retry_after": 60,
-				})
+				writeRateLimitError(w, resetIn)
 				return
 			}
 
@@ -66,20 +57,25 @@ func RateLimitMiddleware(rdb *redis.Client) func(http.Handler) http.Handler {
 	}
 }
 
-// checkRateLimit performs INCR on the key and sets a 60s TTL on first use.
-// Returns true if the request is allowed.
-func checkRateLimit(ctx context.Context, rdb *redis.Client, key string, limit int) (bool, error) {
-	count, err := rdb.Incr(ctx, key).Result()
+// countInWindow counts this request and returns the count so far and the time until the window ends.
+func countInWindow(ctx context.Context, rdb *redis.Client, clientID string) (int64, time.Duration, error) {
+	keys := []string{"ratelimit:" + clientID}
+	result, err := countRequest.Run(ctx, rdb, keys, rateLimitWindow.Milliseconds()).Int64Slice()
 	if err != nil {
-		return false, err
+		return 0, 0, err
 	}
+	return result[0], time.Duration(result[1]) * time.Millisecond, nil
+}
 
-	// On first increment, set the 60s expiry window.
-	if count == 1 {
-		if err := rdb.Expire(ctx, key, time.Minute).Err(); err != nil {
-			slog.Warn("failed to set expire on rate limit key", "key", key, "error", err)
-		}
-	}
+func writeRateLimitError(w http.ResponseWriter, resetIn time.Duration) {
+	// Round up, so a client that waits exactly this long is not rejected again.
+	retryAfter := int((resetIn + time.Second - 1) / time.Second)
 
-	return count <= int64(limit), nil
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	w.WriteHeader(http.StatusTooManyRequests)
+	json.NewEncoder(w).Encode(map[string]any{
+		"error":       "rate_limit_exceeded",
+		"retry_after": retryAfter,
+	})
 }

@@ -57,7 +57,7 @@ public class LocalDockerScalingExecutor implements ScalingExecutor {
                 "replicas", desiredReplicas
             );
 
-            var response = restClient.post()
+            restClient.post()
                     .uri("/scale")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body)
@@ -78,6 +78,11 @@ public class LocalDockerScalingExecutor implements ScalingExecutor {
                 true, desiredReplicas, status.running(), totalLatency,
                 String.format("%s to %d replicas in %dms", direction, desiredReplicas, totalLatency)
             );
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            long elapsed = System.currentTimeMillis() - start;
+            return new ScaleResult(false, desiredReplicas, -1, elapsed, "interrupted");
 
         } catch (Exception e) {
             long elapsed = System.currentTimeMillis() - start;
@@ -106,6 +111,11 @@ public class LocalDockerScalingExecutor implements ScalingExecutor {
             logger.warn("Failed to get replica status: {}", e.getMessage());
             return new ReplicaStatus(-1, -1, targetService);
         }
+    }
+
+    @Override
+    public String mode() {
+        return "local";
     }
 
     @Override
